@@ -44,6 +44,8 @@ class SyncServerTest(unittest.TestCase):
             return e.code, dict(e.headers), e.read()
 
     def test_health_and_auth(self):
+        self.assertEqual(len(self.token), 6)
+        self.assertRegex(self.token, "^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{6}$")
         code, _, body = self.req("/healthz", auth=False)
         self.assertEqual(code, 200)
         self.assertTrue(json.loads(body)["ok"])
@@ -51,6 +53,19 @@ class SyncServerTest(unittest.TestCase):
         self.assertEqual(code, 401)
         code, _, _ = self.req("/v1/status", data=None)
         self.assertEqual(code, 200)
+
+    def test_short_code_guessing_is_rate_limited(self):
+        ip = "203.0.113.77"
+        for _ in range(8):
+            code, _, _ = self.req(
+                "/v1/status", auth=False, headers={"Authorization": "Bearer ZZZZZZ", "X-Real-IP": ip}
+            )
+            self.assertEqual(code, 401)
+        code, headers, _ = self.req(
+            "/v1/status", auth=False, headers={"Authorization": "Bearer ZZZZZZ", "X-Real-IP": ip}
+        )
+        self.assertEqual(code, 429)
+        self.assertGreater(int(headers.get("Retry-After", "0")), 0)
 
     def test_state_conflict_and_history(self):
         code, _, body = self.req("/v1/status")

@@ -27,7 +27,13 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
+CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+CODE_LENGTH = 6
+AUTH_ITERATIONS = 600_000
+AUTH_ATTEMPTS = 8
+AUTH_WINDOW_SECONDS = 600
+AUTH_BLOCK_SECONDS = 900
 SNAPSHOT_MAGIC = b"SGS1"
 BLOB_MAGIC = b"SGB1"
 BLOB_ID_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -44,6 +50,16 @@ def token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def code_hash(token: str, salt_hex: str, iterations: int) -> str:
+    return hashlib.pbkdf2_hmac(
+        "sha256", token.encode("utf-8"), bytes.fromhex(salt_hex), int(iterations)
+    ).hex()
+
+
+def new_sync_code() -> str:
+    return "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LENGTH))
+
+
 class Store:
     def __init__(self, data_dir: str):
         self.data_dir = os.path.abspath(data_dir)
@@ -51,6 +67,7 @@ class Store:
         os.makedirs(self.blobs_dir, mode=0o700, exist_ok=True)
         self.db_path = os.path.join(self.data_dir, "shag-sync.sqlite3")
         self.lock = threading.RLock()
+        self.auth_cache: dict[str, tuple[str, float]] = {}
         self.db = sqlite3.connect(self.db_path, timeout=30, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         with self.lock:
@@ -64,7 +81,9 @@ class Store:
                     auth_hash TEXT NOT NULL UNIQUE,
                     created_at INTEGER NOT NULL,
                     version INTEGER NOT NULL DEFAULT 0,
-                    updated_at INTEGER NOT NULL DEFAULT 0
+                    updated_at INTEGER NOT NULL DEFAULT 0,
+                    auth_salt TEXT,
+                    auth_iterations INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS snapshots(
                     vault_id TEXT NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
@@ -82,17 +101,24 @@ class Store:
                 );
                 """
             )
+            columns = {row[1] for row in self.db.execute("PRAGMA table_info(vaults)")}
+            if "auth_salt" not in columns:
+                self.db.execute("ALTER TABLE vaults ADD COLUMN auth_salt TEXT")
+            if "auth_iterations" not in columns:
+                self.db.execute("ALTER TABLE vaults ADD COLUMN auth_iterations INTEGER NOT NULL DEFAULT 0")
             self.db.commit()
 
     # -- administration -------------------------------------------------
     def create_vault(self, token: str | None = None) -> tuple[str, str]:
-        token = token or secrets.token_hex(32)
+        token = token or new_sync_code()
         vault_id = secrets.token_hex(16)
+        salt = secrets.token_hex(16)
+        verifier = code_hash(token, salt, AUTH_ITERATIONS)
         with self.lock:
             try:
                 self.db.execute(
-                    "INSERT INTO vaults(id, auth_hash, created_at, version, updated_at) VALUES(?,?,?,?,?)",
-                    (vault_id, token_hash(token), now_ms(), 0, 0),
+                    "INSERT INTO vaults(id, auth_hash, created_at, version, updated_at, auth_salt, auth_iterations) VALUES(?,?,?,?,?,?,?)",
+                    (vault_id, verifier, now_ms(), 0, 0, salt, AUTH_ITERATIONS),
                 )
                 self.db.commit()
             except sqlite3.IntegrityError:
@@ -104,10 +130,26 @@ class Store:
         if not token or len(token) > 512:
             return None
         digest = token_hash(token)
+        now = time.monotonic()
+        cached = self.auth_cache.get(digest)
+        if cached is not None and now - cached[1] < 12 * 3600:
+            return cached[0]
         with self.lock:
-            rows = self.db.execute("SELECT id, auth_hash FROM vaults").fetchall()
+            rows = self.db.execute(
+                "SELECT id, auth_hash, auth_salt, auth_iterations FROM vaults"
+            ).fetchall()
         for row in rows:
-            if hmac.compare_digest(row["auth_hash"], digest):
+            if row["auth_salt"] and row["auth_iterations"]:
+                actual = code_hash(token, row["auth_salt"], row["auth_iterations"])
+                if hmac.compare_digest(row["auth_hash"], actual):
+                    if len(self.auth_cache) > 256:
+                        self.auth_cache.clear()
+                    self.auth_cache[digest] = (row["id"], now)
+                    return row["id"]
+            elif hmac.compare_digest(row["auth_hash"], digest):
+                # Compatibility with a vault created by the old server. New vaults
+                # use a slow salted verifier so stealing the database is not enough
+                # to brute-force a short code quickly.
                 return row["id"]
         return None
 
@@ -270,6 +312,10 @@ class Store:
             self.db.close()
 
 
+_AUTH_LOCK = threading.Lock()
+_AUTH_FAILURES: dict[str, dict] = {}
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "ShagSync/" + VERSION
@@ -306,12 +352,32 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(401, {"error": "authorization_required"}, {"WWW-Authenticate": 'Bearer realm="shag"'})
             return None
         token = header[len("Bearer "):].strip()
+        # nginx overwrites X-Real-IP with the actual remote address. Requests on the
+        # localhost listener use the socket address when the header is absent.
+        client = (self.headers.get("X-Real-IP") or self.client_address[0]).strip()
+        now = time.monotonic()
+        with _AUTH_LOCK:
+            state = _AUTH_FAILURES.get(client)
+            if state and state["blocked_until"] > now:
+                retry = max(1, int(state["blocked_until"] - now) + 1)
+                self._send_json(429, {"error": "too_many_attempts"}, {"Retry-After": str(retry)})
+                return None
         vault = self.store.authenticate(token)
         if vault is None:
-            # Limit brute-force effects with a tiny delay; tokens are random 256-bit values.
-            time.sleep(0.15)
+            with _AUTH_LOCK:
+                state = _AUTH_FAILURES.setdefault(client, {"attempts": [], "blocked_until": 0.0})
+                attempts = [t for t in state["attempts"] if now - t < AUTH_WINDOW_SECONDS]
+                attempts.append(now)
+                state["attempts"] = attempts
+                if len(attempts) >= AUTH_ATTEMPTS:
+                    state["blocked_until"] = now + AUTH_BLOCK_SECONDS
+                    state["attempts"] = []
+            # Slow down online guessing of the six-character code.
+            time.sleep(0.25)
             self._send_json(401, {"error": "invalid_token"}, {"WWW-Authenticate": 'Bearer realm="shag"'})
             return None
+        with _AUTH_LOCK:
+            _AUTH_FAILURES.pop(client, None)
         return vault
 
     def _route(self):
